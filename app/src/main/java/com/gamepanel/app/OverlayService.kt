@@ -155,13 +155,14 @@ class OverlayService : Service() {
     private fun deg(v: Float) = if (v.isNaN()) "--" else "${v.roundToInt()}°"
 
     private fun updateUi(m: Metrics) {
-        hud.text = "CPU ${pct(m.cpu)} ${deg(m.cpuTemp)}\nGPU ${pct(m.gpu)}\nBAT ${pct(m.battPct)} ${deg(m.battTemp)}"
+        hud.text = "CPU ${pct(m.cpu)} ${deg(m.cpuTemp)}\nGPU ${pct(m.gpu)} ${deg(m.gpuTemp)}\nBAT ${pct(m.battPct)} ${deg(m.battTemp)}"
         graph.push(m.cpu, m.gpu)
         statViews[0].text = pct(m.cpu)
         statViews[1].text = pct(m.gpu)
         statViews[2].text = deg(m.cpuTemp)
-        statViews[3].text = deg(m.battTemp)
-        statViews[4].text = pct(m.battPct)
+        statViews[3].text = deg(m.gpuTemp)
+        statViews[4].text = deg(m.battTemp)
+        statViews[5].text = pct(m.battPct)
     }
 
     // ---------- UI ----------
@@ -240,7 +241,7 @@ class OverlayService : Service() {
 
         // stats
         val row = LinearLayout(this)
-        for (l in listOf("CPU", "GPU", "CPU °C", "BAT °C", "BAT %")) {
+        for (l in listOf("CPU", "GPU", "CPU °C", "GPU °C", "BAT °C", "BAT %")) {
             val cell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
             val v = label("--", Color.WHITE, 15f).apply { typeface = Typeface.DEFAULT_BOLD }
             statViews.add(v)

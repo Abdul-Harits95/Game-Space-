@@ -14,11 +14,13 @@ import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.Icon
+import android.media.AudioManager
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.provider.Settings
@@ -55,6 +57,10 @@ class OverlayService : Service() {
         private val STROKE = Color.parseColor("#FF3A4652")
         private val GRAY = Color.parseColor("#FF8A96A3")
         private val HUDBG = Color.parseColor("#CC0B0F14")
+        private const val BATT_LIMIT = 42f
+        private const val CPU_LIMIT = 85f
+        private const val GPU_LIMIT = 85f
+        private const val ALERT_COOLDOWN_MS = 60_000L
     }
 
     private lateinit var wm: WindowManager
@@ -66,6 +72,18 @@ class OverlayService : Service() {
     private lateinit var modeText: TextView
     private lateinit var wifiTile: TextView
     private lateinit var timerTile: TextView
+    private lateinit var alertTile: TextView
+    private lateinit var ramText: TextView
+    private lateinit var brightnessBar: SeekBar
+    private lateinit var brightnessLabel: TextView
+    private var draggingBrightness = false
+    private lateinit var volumeBar: SeekBar
+    private lateinit var volumeLabel: TextView
+    private var draggingVolume = false
+    private val audio by lazy { getSystemService(Context.AUDIO_SERVICE) as AudioManager }
+    private val prefs by lazy { getSharedPreferences("game_panel", Context.MODE_PRIVATE) }
+    private var alertOn = true
+    private var lastAlert = 0L
     private val statViews = ArrayList<TextView>()
     private val main = Handler(Looper.getMainLooper())
     private var exec: ScheduledExecutorService? = null
@@ -80,12 +98,14 @@ class OverlayService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
-        if (running) return START_NOT_STICKY
+        // Harus selalu dipanggil setelah startForegroundService(), walau service sudah jalan
         val n = buildNotification()
         if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
         else startForeground(1, n)
+        if (running) return START_NOT_STICKY
         if (!Settings.canDrawOverlays(this)) { stopSelf(); return START_NOT_STICKY }
         running = true
+        alertOn = prefs.getBoolean("alert_on", true)
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         monitor = Monitor(this)
         buildHud()
@@ -123,10 +143,10 @@ class OverlayService : Service() {
     }
 
     // ---------- data ----------
-    private fun openSession() {
+    private fun openSession(tryRoot: Boolean = true) {
         session?.close()
         session = null
-        val root = ShellProvider.openRoot()
+        val root = if (tryRoot) ShellProvider.openRoot() else null
         if (root != null) { session = root; mode = Mode.ROOT }
         else if (ShellProvider.shizukuReady()) {
             val s = ShellProvider.openShizuku()
@@ -145,7 +165,11 @@ class OverlayService : Service() {
     private fun tick() {
         try {
             val cur = session
-            if (mode != Mode.NONE && (cur == null || cur.dead)) openSession()
+            if (cur == null || cur.dead) {
+                if (mode != Mode.NONE) openSession()
+                // Shizuku baru diberi izin setelah panel jalan: coba lagi tanpa memicu prompt su
+                else if (ShellProvider.shizukuReady()) openSession(tryRoot = false)
+            }
             val m = monitor.read(session)
             main.post { updateUi(m) }
         } catch (e: Exception) { }
@@ -155,7 +179,11 @@ class OverlayService : Service() {
     private fun deg(v: Float) = if (v.isNaN()) "--" else "${v.roundToInt()}°"
 
     private fun updateUi(m: Metrics) {
-        hud.text = "CPU ${pct(m.cpu)} ${deg(m.cpuTemp)}\nGPU ${pct(m.gpu)} ${deg(m.gpuTemp)}\nBAT ${pct(m.battPct)} ${deg(m.battTemp)}"
+        val ram = availMb()
+        hud.text = "CPU ${pct(m.cpu)} ${deg(m.cpuTemp)}\nGPU ${pct(m.gpu)} ${deg(m.gpuTemp)}\nBAT ${pct(m.battPct)} ${deg(m.battTemp)}\nRAM ${ram}M"
+        ramText.text = "RAM bebas: $ram MB dari ${totalMb()} MB"
+        checkHeat(m)
+        if (panelOpen) { syncBrightness(); syncVolume() }
         graph.push(m.cpu, m.gpu)
         statViews[0].text = pct(m.cpu)
         statViews[1].text = pct(m.gpu)
@@ -163,6 +191,18 @@ class OverlayService : Service() {
         statViews[3].text = deg(m.gpuTemp)
         statViews[4].text = deg(m.battTemp)
         statViews[5].text = pct(m.battPct)
+    }
+
+    private fun checkHeat(m: Metrics) {
+        if (!alertOn) return
+        val hot = (!m.battTemp.isNaN() && m.battTemp >= BATT_LIMIT) ||
+            (!m.cpuTemp.isNaN() && m.cpuTemp >= CPU_LIMIT) ||
+            (!m.gpuTemp.isNaN() && m.gpuTemp >= GPU_LIMIT)
+        val now = SystemClock.elapsedRealtime()
+        if (!hot || now - lastAlert < ALERT_COOLDOWN_MS) return
+        lastAlert = now
+        toast("⚠ Suhu tinggi! CPU ${deg(m.cpuTemp)} GPU ${deg(m.gpuTemp)} BAT ${deg(m.battTemp)}")
+        vibrate(400)
     }
 
     // ---------- UI ----------
@@ -187,7 +227,12 @@ class OverlayService : Service() {
         hudParams = overlayParams(
             WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
-        ).apply { gravity = Gravity.TOP or Gravity.START; x = dp(8); y = dp(80) }
+        ).apply {
+            gravity = Gravity.TOP or Gravity.START
+            val dm = resources.displayMetrics
+            x = prefs.getInt("hud_x", dp(8)).coerceIn(0, (dm.widthPixels - dp(40)).coerceAtLeast(0))
+            y = prefs.getInt("hud_y", dp(80)).coerceIn(0, (dm.heightPixels - dp(40)).coerceAtLeast(0))
+        }
 
         var sx = 0; var sy = 0; var tx = 0f; var ty = 0f; var moved = false
         hud.setOnTouchListener { _, e ->
@@ -203,6 +248,7 @@ class OverlayService : Service() {
                     }
                 }
                 MotionEvent.ACTION_UP -> if (!moved) openPanel()
+                    else prefs.edit().putInt("hud_x", hudParams.x).putInt("hud_y", hudParams.y).apply()
             }
             true
         }
@@ -251,6 +297,9 @@ class OverlayService : Service() {
         }
         col.addView(row, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(10) })
 
+        ramText = label("RAM bebas: --", GRAY, 11f)
+        col.addView(ramText, LinearLayout.LayoutParams(wrap, wrap).apply { topMargin = dp(8) })
+
         // app shortcuts
         val icons = LinearLayout(this)
         for (pkg in SHORTCUTS) {
@@ -274,11 +323,18 @@ class OverlayService : Service() {
             }
         col.addView(tiles, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(12) })
 
+        alertTile = tile("Alert suhu\nON") { toggleAlert() }
+        val tiles2 = LinearLayout(this)
+        tiles2.addView(alertTile, LinearLayout.LayoutParams(0, wrap, 1f))
+        tiles2.addView(View(this), LinearLayout.LayoutParams(0, wrap, 3f))
+        col.addView(tiles2, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
+        refreshAlertTile()
+
         // brightness
-        col.addView(label("Brightness", GRAY, 11f), LinearLayout.LayoutParams(wrap, wrap).apply { topMargin = dp(12) })
-        col.addView(SeekBar(this).apply {
+        brightnessLabel = label("Brightness", GRAY, 11f)
+        col.addView(brightnessLabel, LinearLayout.LayoutParams(wrap, wrap).apply { topMargin = dp(12) })
+        brightnessBar = SeekBar(this).apply {
             max = 255
-            progress = try { Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS) } catch (e: Exception) { 128 }
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
                     if (fromUser && Settings.System.canWrite(this@OverlayService)) {
@@ -287,21 +343,66 @@ class OverlayService : Service() {
                         Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, v)
                     }
                 }
-                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStartTrackingTouch(s: SeekBar?) { draggingBrightness = true }
                 override fun onStopTrackingTouch(s: SeekBar?) {
+                    draggingBrightness = false
                     if (!Settings.System.canWrite(this@OverlayService)) {
                         val v = (s?.progress ?: 128).coerceIn(1, 255)
                         runShell("settings put system screen_brightness_mode 0; settings put system screen_brightness $v")
                     }
                 }
             })
-        })
+        }
+        col.addView(brightnessBar)
+        syncBrightness()
+
+        // volume (media)
+        volumeLabel = label("Volume media", GRAY, 11f)
+        col.addView(volumeLabel, LinearLayout.LayoutParams(wrap, wrap).apply { topMargin = dp(12) })
+        volumeBar = SeekBar(this).apply {
+            max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (!fromUser) return
+                    try { audio.setStreamVolume(AudioManager.STREAM_MUSIC, p, 0) } catch (e: Exception) {}
+                    updateVolumeLabel(p)
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) { draggingVolume = true }
+                override fun onStopTrackingTouch(s: SeekBar?) { draggingVolume = false }
+            })
+        }
+        col.addView(volumeBar)
+        syncVolume()
 
         panel = ScrollView(this).apply {
             addView(col)
             background = bg(PANEL, dp(14), STROKE, dp(1))
             setOnTouchListener { _, e -> if (e.action == MotionEvent.ACTION_OUTSIDE) closePanel(); false }
         }
+    }
+
+    // Samakan slider dengan brightness sistem (bisa berubah dari quick settings / mode otomatis)
+    private fun syncBrightness() {
+        if (draggingBrightness) return
+        val v = try { Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS) } catch (e: Exception) { return }
+        val auto = try {
+            Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE) ==
+                Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC
+        } catch (e: Exception) { false }
+        brightnessBar.progress = v.coerceIn(0, 255)
+        brightnessLabel.text = if (auto) "Brightness (otomatis)" else "Brightness"
+    }
+
+    private fun updateVolumeLabel(cur: Int) {
+        volumeLabel.text = "Volume media ${cur * 100 / volumeBar.max.coerceAtLeast(1)}%"
+    }
+
+    // Samakan slider dengan volume media (bisa berubah lewat tombol fisik)
+    private fun syncVolume() {
+        if (draggingVolume) return
+        val cur = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+        volumeBar.progress = cur
+        updateVolumeLabel(cur)
     }
 
     private fun openPanel() {
@@ -312,6 +413,8 @@ class OverlayService : Service() {
         hud.visibility = View.GONE
         wm.addView(panel, overlayParams(w, h, WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH).apply { gravity = Gravity.CENTER })
         panelOpen = true
+        syncBrightness()
+        syncVolume()
         refreshWifiTile()
     }
 
@@ -331,60 +434,18 @@ class OverlayService : Service() {
         exec?.execute { s.run(cmd) }
     }
 
-    private fun availMb(): Long {
-        val mi = ActivityManager.MemoryInfo()
-        (getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(mi)
-        return mi.availMem / 1048576
+    private fun memInfo() = ActivityManager.MemoryInfo().also {
+        (getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(it)
+    }
+    private fun availMb(): Long = memInfo().availMem / 1048576
+    private fun totalMb(): Long = memInfo().totalMem / 1048576
+
+    private fun toggleAlert() {
+        alertOn = !alertOn
+        prefs.edit().putBoolean("alert_on", alertOn).apply()
+        refreshAlertTile()
     }
 
-    private fun clearMemory() {
-        val s = session
-        if (s == null) { toast("Butuh root atau Shizuku"); return }
-        toast("Membersihkan…")
-        exec?.execute {
-            val before = availMb()
-            s.run("am kill-all")
-            Thread.sleep(1200)
-            toast("RAM bebas: $before → ${availMb()} MB")
-        }
-    }
-
-    private fun wifiOn() = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager).isWifiEnabled
-
-    private fun toggleWifi() {
-        runShell(if (wifiOn()) "svc wifi disable" else "svc wifi enable")
-        main.postDelayed({ refreshWifiTile() }, 1500)
-    }
-
-    private fun refreshWifiTile() {
-        val on = wifiOn()
-        wifiTile.text = if (on) "Wi-Fi\nON" else "Wi-Fi\nOFF"
-        wifiTile.setTextColor(if (on) ACCENT else Color.WHITE)
-        wifiTile.background = bg(TILE, dp(10), if (on) ACCENT else STROKE, dp(1))
-    }
-
-    private fun screenOff() { closePanel(); runShell("input keyevent 223") }
-
-    private fun cycleTimer() {
-        timerTask?.let { main.removeCallbacks(it) }
-        timerTask = null
-        timerMin = when (timerMin) { 0 -> 15; 15 -> 30; 30 -> 60; else -> 0 }
-        if (timerMin > 0) {
-            val t = Runnable { onTimerDone() }
-            timerTask = t
-            main.postDelayed(t, timerMin * 60_000L)
-        }
-        timerTile.text = if (timerMin == 0) "Timer\nOff" else "Timer\n$timerMin mnt"
-        timerTile.setTextColor(if (timerMin == 0) Color.WHITE else ACCENT)
-    }
-
-    private fun onTimerDone() {
-        timerMin = 0
-        timerTask = null
-        timerTile.text = "Timer\nOff"
-        timerTile.setTextColor(Color.WHITE)
-        toast("Timer selesai")
-        (getSystemService(Context.VIBRATOR_SERVICE) as Vibrator)
-            .vibrate(VibrationEffect.createOneShot(800, VibrationEffect.DEFAULT_AMPLITUDE))
-    }
-}
+    private fun refreshAlertTile() {
+        alertTile.text = if (alertOn) "Alert suhu\nON" else "Alert suhu\nOFF"
+        alertTile.setTextColor(if (alertOn) ACCENT else 

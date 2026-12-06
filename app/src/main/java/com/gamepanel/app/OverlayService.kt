@@ -39,7 +39,10 @@ import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledExecutorService
 import java.util.concurrent.TimeUnit
 import kotlin.math.abs
+import kotlin.math.exp
+import kotlin.math.ln
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 class OverlayService : Service() {
 
@@ -77,6 +80,8 @@ class OverlayService : Service() {
     private lateinit var brightnessBar: SeekBar
     private lateinit var brightnessLabel: TextView
     private var draggingBrightness = false
+    private var brMin = 1
+    private var brMax = 255
     private lateinit var volumeBar: SeekBar
     private lateinit var volumeLabel: TextView
     private var draggingVolume = false
@@ -330,24 +335,27 @@ class OverlayService : Service() {
         col.addView(tiles2, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(8) })
         refreshAlertTile()
 
-        // brightness
+        // brightness: 0-100% mengikuti kurva bawaan Android (sama seperti slider sistem)
+        brMax = sysInt("config_screenBrightnessSettingMaximum", 255).coerceAtLeast(2)
+        brMin = sysInt("config_screenBrightnessSettingMinimum", 1).coerceIn(0, brMax - 1)
         brightnessLabel = label("Brightness", GRAY, 11f)
         col.addView(brightnessLabel, LinearLayout.LayoutParams(wrap, wrap).apply { topMargin = dp(12) })
         brightnessBar = SeekBar(this).apply {
-            max = 255
+            max = 100
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
-                    if (fromUser && Settings.System.canWrite(this@OverlayService)) {
-                        val v = p.coerceIn(1, 255)
+                    if (!fromUser) return
+                    updateBrightnessLabel(p, false)
+                    if (Settings.System.canWrite(this@OverlayService)) {
                         Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
-                        Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, v)
+                        Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, pctToBr(p))
                     }
                 }
                 override fun onStartTrackingTouch(s: SeekBar?) { draggingBrightness = true }
                 override fun onStopTrackingTouch(s: SeekBar?) {
                     draggingBrightness = false
                     if (!Settings.System.canWrite(this@OverlayService)) {
-                        val v = (s?.progress ?: 128).coerceIn(1, 255)
+                        val v = pctToBr(s?.progress ?: 100)
                         runShell("settings put system screen_brightness_mode 0; settings put system screen_brightness $v")
                     }
                 }
@@ -381,16 +389,44 @@ class OverlayService : Service() {
         }
     }
 
+        // Ambil nilai resource integer dari framework Android (beda tiap merek HP)
+    private fun sysInt(name: String, def: Int): Int = try {
+        val r = android.content.res.Resources.getSystem()
+        val id = r.getIdentifier(name, "integer", "android")
+        if (id != 0) r.getInteger(id) else def
+    } catch (e: Exception) { def }
+
+    // Kurva brightness bawaan Android (HLG): nilai setting <-> posisi slider 0..100%
+    private fun brToPct(v: Int): Int {
+        val lin = ((v - brMin).toFloat() / (brMax - brMin)).coerceIn(0f, 1f) * 12f
+        val g = if (lin <= 1f) sqrt(lin) * 0.5f else 0.17883277f * ln(lin - 0.28466892f) + 0.55991073f
+        return (g * 100f).roundToInt().coerceIn(0, 100)
+    }
+
+    private fun pctToBr(pct: Int): Int {
+        val x = pct / 100f
+        val lin = if (x <= 0.5f) (x / 0.5f) * (x / 0.5f) else exp((x - 0.55991073f) / 0.17883277f) + 0.28466892f
+        val n = lin.coerceIn(0f, 12f) / 12f
+        return (brMin + n * (brMax - brMin)).roundToInt().coerceIn(maxOf(brMin, 1), brMax)
+    }
+
+    private fun updateBrightnessLabel(pct: Int, auto: Boolean) {
+        val tag = if (auto) " (otomatis)" else ""
+        brightnessLabel.text = "Brightness$tag $pct%"
+    }
+
     // Samakan slider dengan brightness sistem (bisa berubah dari quick settings / mode otomatis)
     private fun syncBrightness() {
         if (draggingBrightness) return
         val v = try { Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS) } catch (e: Exception) { return }
+        if (v > brMax) brMax = v // jaga-jaga kalau rentang HP lebih besar
         val auto = try {
             Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE) ==
                 Settings.System.SCREEN_BRIGHTNESS_MODE_AUTOMATIC
         } catch (e: Exception) { false }
-        brightnessBar.progress = v.coerceIn(0, 255)
-        brightnessLabel.text = if (auto) "Brightness (otomatis)" else "Brightness"
+        val pct = brToPct(v)
+        brightnessBar.progress = pct
+        updateBrightnessLabel(pct, auto)
     }
 
     private fun updateVolumeLabel(cur: Int) {
@@ -440,7 +476,7 @@ class OverlayService : Service() {
     private fun availMb(): Long = memInfo().availMem / 1048576
     private fun totalMb(): Long = memInfo().totalMem / 1048576
 
-        private fun toggleAlert() {
+    private fun toggleAlert() {
         alertOn = !alertOn
         prefs.edit().putBoolean("alert_on", alertOn).apply()
         refreshAlertTile()

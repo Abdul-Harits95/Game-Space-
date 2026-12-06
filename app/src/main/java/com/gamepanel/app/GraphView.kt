@@ -20,7 +20,7 @@ class GraphView(ctx: Context) : View(ctx) {
     private val grid = Paint().apply { color = Color.parseColor("#33FFFFFF"); strokeWidth = 1f }
 
     fun push(c: Int, g: Int) {
-        cpu.add(c.coerceIn(0, 100)); gpu.add(g.coerceIn(0, 100))
+        cpu.add(if (c < 0) -1 else c.coerceAtMost(100)); gpu.add(if (g < 0) -1 else g.coerceAtMost(100))
         if (cpu.size > maxN) cpu.removeAt(0)
         if (gpu.size > maxN) gpu.removeAt(0)
         invalidate()
@@ -37,10 +37,12 @@ class GraphView(ctx: Context) : View(ctx) {
     private fun draw(canvas: Canvas, list: List<Int>, p: Paint, w: Float, h: Float) {
         if (list.size < 2) return
         val path = Path()
+        var pen = false // putus garis saat data tidak tersedia (-1)
         list.forEachIndexed { i, v ->
+            if (v < 0) { pen = false; return@forEachIndexed }
             val x = w * i / (maxN - 1)
             val y = h - h * v / 100f
-            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+            if (!pen) { path.moveTo(x, y); pen = true } else path.lineTo(x, y)
         }
         canvas.drawPath(path, p)
     }

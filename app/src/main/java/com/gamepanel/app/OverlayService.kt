@@ -1,0 +1,389 @@
+package com.gamepanel.app
+
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.app.ActivityManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.ServiceInfo
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.Icon
+import android.net.wifi.WifiManager
+import android.os.Build
+import android.os.Handler
+import android.os.IBinder
+import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.provider.Settings
+import android.view.Gravity
+import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.ImageView
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.SeekBar
+import android.widget.TextView
+import android.widget.Toast
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledExecutorService
+import java.util.concurrent.TimeUnit
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+class OverlayService : Service() {
+
+    companion object {
+        const val ACTION_STOP = "com.gamepanel.app.STOP"
+        private const val CH = "game_panel"
+        private val SHORTCUTS = listOf(
+            "com.whatsapp", "com.instagram.android", "com.zhiliaoapp.musically",
+            "org.telegram.messenger", "com.facebook.katana"
+        )
+        private val ACCENT = Color.parseColor("#B4E33D")
+        private val CYAN = Color.parseColor("#00E5FF")
+        private val PANEL = Color.parseColor("#F2111519")
+        private val TILE = Color.parseColor("#FF1C232B")
+        private val STROKE = Color.parseColor("#FF3A4652")
+        private val GRAY = Color.parseColor("#FF8A96A3")
+        private val HUDBG = Color.parseColor("#CC0B0F14")
+    }
+
+    private lateinit var wm: WindowManager
+    private lateinit var monitor: Monitor
+    private lateinit var hud: TextView
+    private lateinit var hudParams: WindowManager.LayoutParams
+    private lateinit var panel: View
+    private lateinit var graph: GraphView
+    private lateinit var modeText: TextView
+    private lateinit var wifiTile: TextView
+    private lateinit var timerTile: TextView
+    private val statViews = ArrayList<TextView>()
+    private val main = Handler(Looper.getMainLooper())
+    private var exec: ScheduledExecutorService? = null
+    private var session: ShellSession? = null
+    private var mode = Mode.NONE
+    private var panelOpen = false
+    private var running = false
+    private var timerMin = 0
+    private var timerTask: Runnable? = null
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent?.action == ACTION_STOP) { stopSelf(); return START_NOT_STICKY }
+        if (running) return START_NOT_STICKY
+        val n = buildNotification()
+        if (Build.VERSION.SDK_INT >= 34) startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        else startForeground(1, n)
+        if (!Settings.canDrawOverlays(this)) { stopSelf(); return START_NOT_STICKY }
+        running = true
+        wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        monitor = Monitor(this)
+        buildHud()
+        buildPanel()
+        wm.addView(hud, hudParams)
+        val ex = Executors.newSingleThreadScheduledExecutor()
+        exec = ex
+        ex.execute { openSession() }
+        ex.scheduleWithFixedDelay({ tick() }, 500, 1000, TimeUnit.MILLISECONDS)
+        return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        main.removeCallbacksAndMessages(null)
+        exec?.shutdownNow()
+        val s = session
+        Thread { s?.close() }.start()
+        runCatching { if (panelOpen) wm.removeView(panel) }
+        runCatching { wm.removeView(hud) }
+        super.onDestroy()
+    }
+
+    private fun buildNotification(): Notification {
+        getSystemService(NotificationManager::class.java)
+            .createNotificationChannel(NotificationChannel(CH, "Game Panel", NotificationManager.IMPORTANCE_LOW))
+        val stop = PendingIntent.getService(
+            this, 0, Intent(this, OverlayService::class.java).setAction(ACTION_STOP), PendingIntent.FLAG_IMMUTABLE
+        )
+        return Notification.Builder(this, CH)
+            .setSmallIcon(android.R.drawable.ic_dialog_info)
+            .setContentTitle("Game Panel aktif")
+            .setOngoing(true)
+            .addAction(Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_delete), "Stop", stop).build())
+            .build()
+    }
+
+    // ---------- data ----------
+    private fun openSession() {
+        session?.close()
+        session = null
+        val root = ShellProvider.openRoot()
+        if (root != null) { session = root; mode = Mode.ROOT }
+        else if (ShellProvider.shizukuReady()) {
+            val s = ShellProvider.openShizuku()
+            session = s
+            mode = if (s != null) Mode.SHIZUKU else Mode.NONE
+        } else mode = Mode.NONE
+        main.post { modeText.text = modeLabel() }
+    }
+
+    private fun modeLabel() = when (mode) {
+        Mode.ROOT -> "Mode: Root"
+        Mode.SHIZUKU -> "Mode: Shizuku"
+        Mode.NONE -> "Mode: Terbatas (tanpa root/Shizuku)"
+    }
+
+    private fun tick() {
+        try {
+            val cur = session
+            if (mode != Mode.NONE && (cur == null || cur.dead)) openSession()
+            val m = monitor.read(session)
+            main.post { updateUi(m) }
+        } catch (e: Exception) { }
+    }
+
+    private fun pct(v: Int) = if (v < 0) "--" else "$v%"
+    private fun deg(v: Float) = if (v.isNaN()) "--" else "${v.roundToInt()}°"
+
+    private fun updateUi(m: Metrics) {
+        hud.text = "CPU ${pct(m.cpu)} ${deg(m.cpuTemp)}\nGPU ${pct(m.gpu)}\nBAT ${pct(m.battPct)} ${deg(m.battTemp)}"
+        graph.push(m.cpu, m.gpu)
+        statViews[0].text = pct(m.cpu)
+        statViews[1].text = pct(m.gpu)
+        statViews[2].text = deg(m.cpuTemp)
+        statViews[3].text = deg(m.battTemp)
+        statViews[4].text = pct(m.battPct)
+    }
+
+    // ---------- UI ----------
+    private fun dp(v: Int) = (v * resources.displayMetrics.density).roundToInt()
+
+    private fun bg(fill: Int, r: Int, stroke: Int, sw: Int) = GradientDrawable().apply {
+        setColor(fill); cornerRadius = r.toFloat(); if (sw > 0) setStroke(sw, stroke)
+    }
+
+    private fun overlayParams(w: Int, h: Int, flags: Int) = WindowManager.LayoutParams(
+        w, h, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+        WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or flags, PixelFormat.TRANSLUCENT
+    )
+
+    private fun buildHud() {
+        hud = TextView(this).apply {
+            setTextColor(Color.WHITE); textSize = 11f; typeface = Typeface.MONOSPACE
+            setPadding(dp(8), dp(5), dp(8), dp(5))
+            background = bg(HUDBG, dp(8), 0, 0)
+            text = "CPU --\nGPU --\nBAT --"
+        }
+        hudParams = overlayParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+        ).apply { gravity = Gravity.TOP or Gravity.START; x = dp(8); y = dp(80) }
+
+        var sx = 0; var sy = 0; var tx = 0f; var ty = 0f; var moved = false
+        hud.setOnTouchListener { _, e ->
+            when (e.action) {
+                MotionEvent.ACTION_DOWN -> { sx = hudParams.x; sy = hudParams.y; tx = e.rawX; ty = e.rawY; moved = false }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = e.rawX - tx
+                    val dy = e.rawY - ty
+                    if (abs(dx) > dp(6) || abs(dy) > dp(6)) moved = true
+                    if (moved) {
+                        hudParams.x = sx + dx.toInt(); hudParams.y = sy + dy.toInt()
+                        wm.updateViewLayout(hud, hudParams)
+                    }
+                }
+                MotionEvent.ACTION_UP -> if (!moved) openPanel()
+            }
+            true
+        }
+    }
+
+    private fun buildPanel() {
+        val col = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(14), dp(12), dp(14), dp(14))
+        }
+        val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+        val match = ViewGroup.LayoutParams.MATCH_PARENT
+
+        fun label(t: String, c: Int, sp: Float) = TextView(this).apply { text = t; setTextColor(c); textSize = sp }
+        fun tile(t: String, onClick: () -> Unit) = TextView(this).apply {
+            text = t; setTextColor(Color.WHITE); textSize = 12f; gravity = Gravity.CENTER; minLines = 2
+            setPadding(dp(4), dp(12), dp(4), dp(12))
+            background = bg(TILE, dp(10), STROKE, dp(1))
+            setOnClickListener { onClick() }
+        }
+
+        // header
+        val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+        header.addView(label("GAME PANEL", ACCENT, 16f).apply { typeface = Typeface.DEFAULT_BOLD }, LinearLayout.LayoutParams(0, wrap, 1f))
+        header.addView(label("✕", Color.WHITE, 20f).apply { setPadding(dp(12), 0, 0, 0); setOnClickListener { closePanel() } })
+        col.addView(header)
+        modeText = label(modeLabel(), GRAY, 11f)
+        col.addView(modeText)
+
+        // graph + legend
+        graph = GraphView(this)
+        col.addView(graph, LinearLayout.LayoutParams(match, dp(100)).apply { topMargin = dp(8) })
+        val legend = LinearLayout(this)
+        legend.addView(label("● CPU %", ACCENT, 11f))
+        legend.addView(label("● GPU %", CYAN, 11f).apply { setPadding(dp(12), 0, 0, 0) })
+        col.addView(legend)
+
+        // stats
+        val row = LinearLayout(this)
+        for (l in listOf("CPU", "GPU", "CPU °C", "BAT °C", "BAT %")) {
+            val cell = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER }
+            val v = label("--", Color.WHITE, 15f).apply { typeface = Typeface.DEFAULT_BOLD }
+            statViews.add(v)
+            cell.addView(v)
+            cell.addView(label(l, GRAY, 10f))
+            row.addView(cell, LinearLayout.LayoutParams(0, wrap, 1f))
+        }
+        col.addView(row, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(10) })
+
+        // app shortcuts
+        val icons = LinearLayout(this)
+        for (pkg in SHORTCUTS) {
+            val li = packageManager.getLaunchIntentForPackage(pkg) ?: continue
+            val ic = try { packageManager.getApplicationIcon(pkg) } catch (e: Exception) { continue }
+            val iv = ImageView(this).apply {
+                setImageDrawable(ic)
+                setOnClickListener { closePanel(); li.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK); startActivity(li) }
+            }
+            icons.addView(iv, LinearLayout.LayoutParams(dp(40), dp(40)).apply { rightMargin = dp(10) })
+        }
+        if (icons.childCount > 0) col.addView(icons, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(12) })
+
+        // tiles
+        wifiTile = tile("Wi-Fi") { toggleWifi() }
+        timerTile = tile("Timer\nOff") { cycleTimer() }
+        val tiles = LinearLayout(this)
+        listOf(tile("Clear\nmemory") { clearMemory() }, wifiTile, tile("Matikan\nlayar") { screenOff() }, timerTile)
+            .forEachIndexed { i, t ->
+                tiles.addView(t, LinearLayout.LayoutParams(0, wrap, 1f).apply { if (i > 0) leftMargin = dp(8) })
+            }
+        col.addView(tiles, LinearLayout.LayoutParams(match, wrap).apply { topMargin = dp(12) })
+
+        // brightness
+        col.addView(label("Brightness", GRAY, 11f), LinearLayout.LayoutParams(wrap, wrap).apply { topMargin = dp(12) })
+        col.addView(SeekBar(this).apply {
+            max = 255
+            progress = try { Settings.System.getInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS) } catch (e: Exception) { 128 }
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) {
+                    if (fromUser && Settings.System.canWrite(this@OverlayService)) {
+                        val v = p.coerceIn(1, 255)
+                        Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+                        Settings.System.putInt(contentResolver, Settings.System.SCREEN_BRIGHTNESS, v)
+                    }
+                }
+                override fun onStartTrackingTouch(s: SeekBar?) {}
+                override fun onStopTrackingTouch(s: SeekBar?) {
+                    if (!Settings.System.canWrite(this@OverlayService)) {
+                        val v = (s?.progress ?: 128).coerceIn(1, 255)
+                        runShell("settings put system screen_brightness_mode 0; settings put system screen_brightness $v")
+                    }
+                }
+            })
+        })
+
+        panel = ScrollView(this).apply {
+            addView(col)
+            background = bg(PANEL, dp(14), STROKE, dp(1))
+            setOnTouchListener { _, e -> if (e.action == MotionEvent.ACTION_OUTSIDE) closePanel(); false }
+        }
+    }
+
+    private fun openPanel() {
+        if (panelOpen) return
+        val dm = resources.displayMetrics
+        val w = minOf((dm.widthPixels * 0.9).toInt(), dp(420))
+        val h = if (dm.heightPixels > dm.widthPixels) WindowManager.LayoutParams.WRAP_CONTENT else (dm.heightPixels * 0.92).toInt()
+        hud.visibility = View.GONE
+        wm.addView(panel, overlayParams(w, h, WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH).apply { gravity = Gravity.CENTER })
+        panelOpen = true
+        refreshWifiTile()
+    }
+
+    private fun closePanel() {
+        if (!panelOpen) return
+        wm.removeView(panel)
+        panelOpen = false
+        hud.visibility = View.VISIBLE
+    }
+
+    // ---------- actions ----------
+    private fun toast(t: String) { main.post { Toast.makeText(this, t, Toast.LENGTH_SHORT).show() } }
+
+    private fun runShell(cmd: String) {
+        val s = session
+        if (s == null) { toast("Butuh root atau Shizuku"); return }
+        exec?.execute { s.run(cmd) }
+    }
+
+    private fun availMb(): Long {
+        val mi = ActivityManager.MemoryInfo()
+        (getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(mi)
+        return mi.availMem / 1048576
+    }
+
+    private fun clearMemory() {
+        val s = session
+        if (s == null) { toast("Butuh root atau Shizuku"); return }
+        toast("Membersihkan…")
+        exec?.execute {
+            val before = availMb()
+            s.run("am kill-all")
+            Thread.sleep(1200)
+            toast("RAM bebas: $before → ${availMb()} MB")
+        }
+    }
+
+    private fun wifiOn() = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager).isWifiEnabled
+
+    private fun toggleWifi() {
+        runShell(if (wifiOn()) "svc wifi disable" else "svc wifi enable")
+        main.postDelayed({ refreshWifiTile() }, 1500)
+    }
+
+    private fun refreshWifiTile() {
+        val on = wifiOn()
+        wifiTile.text = if (on) "Wi-Fi\nON" else "Wi-Fi\nOFF"
+        wifiTile.setTextColor(if (on) ACCENT else Color.WHITE)
+        wifiTile.background = bg(TILE, dp(10), if (on) ACCENT else STROKE, dp(1))
+    }
+
+    private fun screenOff() { closePanel(); runShell("input keyevent 223") }
+
+    private fun cycleTimer() {
+        timerTask?.let { main.removeCallbacks(it) }
+        timerTask = null
+        timerMin = when (timerMin) { 0 -> 15; 15 -> 30; 30 -> 60; else -> 0 }
+        if (timerMin > 0) {
+            val t = Runnable { onTimerDone() }
+            timerTask = t
+            main.postDelayed(t, timerMin * 60_000L)
+        }
+        timerTile.text = if (timerMin == 0) "Timer\nOff" else "Timer\n$timerMin mnt"
+        timerTile.setTextColor(if (timerMin == 0) Color.WHITE else ACCENT)
+    }
+
+    private fun onTimerDone() {
+        timerMin = 0
+        timerTask = null
+        timerTile.text = "Timer\nOff"
+        timerTile.setTextColor(Color.WHITE)
+        toast("Timer selesai")
+        (getSystemService(Context.VIBRATOR_SERVICE) as Vibrator)
+            .vibrate(VibrationEffect.createOneShot(800, VibrationEffect.DEFAULT_AMPLITUDE))
+    }
+}

@@ -440,7 +440,7 @@ class OverlayService : Service() {
     private fun availMb(): Long = memInfo().availMem / 1048576
     private fun totalMb(): Long = memInfo().totalMem / 1048576
 
-    private fun toggleAlert() {
+        private fun toggleAlert() {
         alertOn = !alertOn
         prefs.edit().putBoolean("alert_on", alertOn).apply()
         refreshAlertTile()
@@ -448,4 +448,61 @@ class OverlayService : Service() {
 
     private fun refreshAlertTile() {
         alertTile.text = if (alertOn) "Alert suhu\nON" else "Alert suhu\nOFF"
-        alertTile.setTextColor(if (alertOn) ACCENT else 
+        alertTile.setTextColor(if (alertOn) ACCENT else Color.WHITE)
+        alertTile.background = bg(TILE, dp(10), if (alertOn) ACCENT else STROKE, dp(1))
+    }
+
+    private fun vibrate(ms: Long) {
+        (getSystemService(Context.VIBRATOR_SERVICE) as Vibrator)
+            .vibrate(VibrationEffect.createOneShot(ms, VibrationEffect.DEFAULT_AMPLITUDE))
+    }
+
+    private fun clearMemory() {
+        val s = session
+        if (s == null) { toast("Butuh root atau Shizuku"); return }
+        toast("Membersihkan…")
+        exec?.execute {
+            val before = availMb()
+            s.run("am kill-all")
+            main.postDelayed({ toast("RAM bebas: $before → ${availMb()} MB") }, 1200)
+        }
+    }
+
+    private fun wifiOn() = (applicationContext.getSystemService(Context.WIFI_SERVICE) as WifiManager).isWifiEnabled
+
+    private fun toggleWifi() {
+        runShell(if (wifiOn()) "svc wifi disable" else "svc wifi enable")
+        main.postDelayed({ refreshWifiTile() }, 1500)
+    }
+
+    private fun refreshWifiTile() {
+        val on = wifiOn()
+        wifiTile.text = if (on) "Wi-Fi\nON" else "Wi-Fi\nOFF"
+        wifiTile.setTextColor(if (on) ACCENT else Color.WHITE)
+        wifiTile.background = bg(TILE, dp(10), if (on) ACCENT else STROKE, dp(1))
+    }
+
+    private fun screenOff() { closePanel(); runShell("input keyevent 223") }
+
+    private fun cycleTimer() {
+        timerTask?.let { main.removeCallbacks(it) }
+        timerTask = null
+        timerMin = when (timerMin) { 0 -> 15; 15 -> 30; 30 -> 60; else -> 0 }
+        if (timerMin > 0) {
+            val t = Runnable { onTimerDone() }
+            timerTask = t
+            main.postDelayed(t, timerMin * 60_000L)
+        }
+        timerTile.text = if (timerMin == 0) "Timer\nOff" else "Timer\n$timerMin mnt"
+        timerTile.setTextColor(if (timerMin == 0) Color.WHITE else ACCENT)
+    }
+
+    private fun onTimerDone() {
+        timerMin = 0
+        timerTask = null
+        timerTile.text = "Timer\nOff"
+        timerTile.setTextColor(Color.WHITE)
+        toast("Timer selesai")
+        vibrate(800)
+    }
+}

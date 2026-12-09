@@ -70,10 +70,11 @@ class FloatButton(ctx: Context) : View(ctx) {
 
     private companion object {
         val RED = Color.parseColor("#D93025")
-        val N_DARK = Color.argb(215, 36, 36, 40)
+        // Opak (bukan transparan): tombol tiruan di PanelHost harus identik dengan tombol asli saat menumpuk
+        val N_DARK = Color.rgb(36, 36, 40)
         val N_GRAY1 = Color.parseColor("#96969C")
         val N_GRAY2 = Color.parseColor("#CDCDD2")
-        val N_RED_OUT = Color.argb(215, 90, 14, 14)
+        val N_RED_OUT = Color.rgb(90, 14, 14)
         val N_RED_1 = Color.parseColor("#C5221F")
         val N_RED_2 = Color.parseColor("#F28B82")
     }

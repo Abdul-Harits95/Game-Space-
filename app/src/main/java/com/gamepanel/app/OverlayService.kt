@@ -328,47 +328,19 @@ class OverlayService : Service() {
         floatApp(launch, comp, pkg, sh)
     }
 
-    // Jendela ala bubble: bentuk sama dengan layar, sudut membulat + border + ikon bubble aplikasi. Tanpa notifikasi.
+    // Jendela mengambang tanpa bingkai melengkung. Ukuran mengikuti orientasi layar (lihat floatingBounds).
     private fun floatApp(launch: Intent, comp: String, pkg: String, sh: ShellSession) {
         removeFloat(pkg)
-        val landscape = launch.component?.let { isLandscapeApp(it) } ?: false
-        val bounds = floatingBounds(landscape, floatFrames.size)
-        val radius = minOf(dp(22), minOf(bounds.width(), bounds.height()) / 4)
+        val bounds = floatingBounds(floatFrames.size)
         val scr = screenSize()
-        val rawPath = externalCacheDir?.let { File(it, "float.raw").absolutePath }
-        // Panel ditutup seketika dan tombol disembunyikan, lalu latar di 4 sudut calon jendela difoto sebelum jendela muncul.
         closePanel()
         main.postDelayed({
-            fab.alpha = 0f
-            main.postDelayed({
-                actionExec.execute {
-                    val corners = arrayOfNulls<Bitmap>(4)
-                    if (rawPath != null) snapshotCorners(sh, rawPath, bounds, radius, corners)
-                    main.post { fab.alpha = 1f; scheduleFabFade() }
-                    startFloating(sh, launch, comp, pkg, bounds, radius, corners, scr)
-                }
-            }, 90)
+            actionExec.execute { startFloating(sh, launch, comp, pkg, bounds, scr) }
         }, 140)
     }
 
-    private fun snapshotCorners(sh: ShellSession, path: String, b: Rect, r: Int, out: Array<Bitmap?>) {
-        val shot = captureRaw(sh, path) ?: return
-        try {
-            val xs = intArrayOf(b.left, b.right - r, b.right - r, b.left)
-            val ys = intArrayOf(b.top, b.top, b.bottom - r, b.bottom - r)
-            for (i in 0 until 4) {
-                if (xs[i] >= 0 && ys[i] >= 0 && xs[i] + r <= shot.width && ys[i] + r <= shot.height) {
-                    out[i] = Bitmap.createBitmap(shot, xs[i], ys[i], r, r)
-                }
-            }
-        } finally {
-            shot.recycle()
-        }
-    }
-
     private fun startFloating(
-        sh: ShellSession, launch: Intent, comp: String, pkg: String, bounds: Rect, radius: Int,
-        corners: Array<Bitmap?>, scr: android.graphics.Point
+        sh: ShellSession, launch: Intent, comp: String, pkg: String, bounds: Rect, scr: android.graphics.Point
     ) {
         if (!resizableForced) {
             // Opsi pengembang "paksa aktivitas bisa diubah ukuran": supaya semua aplikasi ikut ukuran yang sama
@@ -378,20 +350,19 @@ class OverlayService : Service() {
         // windowingMode 5 = freeform. Kalau perintah gagal, jatuh ke cara biasa.
         val out = try { sh.run("am start --user 0 --windowingMode 5 -n $comp 2>&1") } catch (e: Exception) { "Error" }
         if (out.contains("Error", ignoreCase = true) || out.contains("Exception")) {
-            for (b in corners) runCatching { b?.recycle() }
             main.post { runCatching { startActivity(launch) }.onFailure { toast("Tidak bisa membuka aplikasi") } }
             return
         }
         resizeFloating(sh, pkg, bounds) { id ->
-            main.post { showFloat(pkg, id, bounds, radius, corners, scr) }
+            main.post { showFloat(pkg, id, bounds, scr) }
         }
     }
 
-    private fun showFloat(pkg: String, id: String, bounds: Rect, radius: Int, corners: Array<Bitmap?>, scr: android.graphics.Point) {
+    private fun showFloat(pkg: String, id: String, bounds: Rect, scr: android.graphics.Point) {
         if (!running) return
         removeFloat(pkg)
         val icon = runCatching { packageManager.getApplicationIcon(pkg) }.getOrNull()
-        val f = FloatFrame(this, wm, pkg, Rect(bounds), radius, corners, icon, scr)
+        val f = FloatFrame(this, wm, pkg, Rect(bounds), icon, scr)
         f.taskId = id
         floatFrames[pkg] = f
         f.show()
@@ -412,31 +383,28 @@ class OverlayService : Service() {
         }
     } catch (e: Exception) { false }
 
-    // Ukuran jendela ala bubble: proporsinya sama dengan layar (bentuk aplikasi asli, tidak jadi kotak 16:9 yang terpotong),
-    // hampir selebar layar, dan menyisakan ruang di atas untuk ikon bubble. Jendela berikutnya bergeser sedikit agar tidak menumpuk.
+    // Ukuran jendela mengikuti orientasi layar, diambil persis dari contoh di layar 1080x2400:
+    //  - portrait : kiri 80, atas 447, lebar 880, tinggi 1318
+    //  - landscape: kiri 55, atas 85,  lebar 828, tinggi 920 (layar 2400x1080)
+    // Dihitung sebagai pecahan layar supaya tetap sama di layar lain. Jendela berikutnya bergeser sedikit.
     @Suppress("DEPRECATION")
-    private fun floatingBounds(landscape: Boolean, index: Int): Rect {
+    private fun floatingBounds(index: Int): Rect {
         val dm = android.util.DisplayMetrics()
         wm.defaultDisplay.getRealMetrics(dm)
         val sw = dm.widthPixels
         val shh = dm.heightPixels
-        val sbId = resources.getIdentifier("status_bar_height", "dimen", "android")
-        val top0 = if (sbId > 0) resources.getDimensionPixelSize(sbId) else dp(28)
-        val bubbleSpace = dp(64) // ruang untuk ikon bubble di atas jendela
-        val bottomGap = dp(16)
-        val availW = sw - dp(16)
-        val availH = (shh - top0 - bubbleSpace - bottomGap).coerceAtLeast(dp(200))
-        // rasio layar: potret = lebar:tinggi layar, lanskap = kebalikannya
-        val ratio = if (landscape) shh.toFloat() / sw else sw.toFloat() / shh // lebar / tinggi jendela
-        var w = availW
-        var h = (w / ratio).toInt()
-        if (h > availH) { h = availH; w = (h * ratio).toInt() }
-        w = w and 1.inv()
-        h = h and 1.inv()
+        val l: Float; val t: Float; val w: Float; val h: Float
+        if (sw > shh) { // landscape
+            l = 55f / 2400f; t = 85f / 1080f; w = 828f / 2400f; h = 920f / 1080f
+        } else {        // portrait
+            l = 80f / 1080f; t = 447f / 2400f; w = 880f / 1080f; h = 1318f / 2400f
+        }
+        val bw = (sw * w).toInt() and 1.inv()
+        val bh = (shh * h).toInt() and 1.inv()
         val step = dp(20) * (index % 4)
-        val left = ((sw - w) / 2 + step).coerceIn(0, (sw - w).coerceAtLeast(0))
-        val top = (top0 + bubbleSpace + step).coerceIn(top0 + bubbleSpace, (shh - h - bottomGap).coerceAtLeast(top0 + bubbleSpace))
-        return Rect(left, top, left + w, top + h)
+        val left = (sw * l).toInt().plus(step).coerceIn(0, (sw - bw).coerceAtLeast(0))
+        val top = (shh * t).toInt().plus(step).coerceIn(0, (shh - bh).coerceAtLeast(0))
+        return Rect(left, top, left + bw, top + bh)
     }
 
     // Id task dicari dari ActivityRecord milik paket (tidak bergantung affinity), cadangan lewat recents.

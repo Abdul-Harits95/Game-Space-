@@ -325,11 +325,22 @@ class OverlayService : Service() {
             // di tempatnya tanpa tahap "muncul di posisi bawaan lalu digeser/dibesarkan".
             val id = if (launchWithBounds(launch, bounds)) waitTaskId(sh, pkg) else ""
             if (id.isNotEmpty() && taskIsFreeform(sh, id)) {
-                // Biasanya sudah pas. Kalau ukurannya ternyata beda, dirapikan sekali.
-                val now = parseTaskBounds(taskInfo(sh, id))
-                if (now == null || !closeTo(now, bounds)) {
-                    sh.run("am task resizeable $id 3 2>&1")
-                    sh.run("am task resize $id ${bounds.left},${bounds.top},${bounds.right},${bounds.bottom} 2>&1")
+                // Sebagian aplikasi baru benar-benar menerima ukuran setelah jendelanya siap, jadi ukurannya
+                // diperiksa dan dirapikan beberapa kali sampai dua pemeriksaan berturut-turut sudah pas.
+                sh.run("am task resizeable $id 3 2>&1")
+                var okCount = 0
+                for (i in 0 until 8) {
+                    val now = parseTaskBounds(taskInfo(sh, id))
+                    if (now != null && closeTo(now, bounds)) {
+                        if (++okCount >= 2) break
+                    } else {
+                        okCount = 0
+                        val r = sh.run("am task resize $id ${bounds.left},${bounds.top},${bounds.right},${bounds.bottom} 2>&1")
+                        if (r.contains("rror") || r.contains("xception") || r.contains("sage")) {
+                            sh.run("am task resize $id ${bounds.left} ${bounds.top} ${bounds.right} ${bounds.bottom} 2>&1")
+                        }
+                    }
+                    Thread.sleep(150)
                 }
                 return
             }
@@ -429,9 +440,9 @@ class OverlayService : Service() {
         }
     } catch (e: Exception) { false }
 
-    // Ukuran jendela mengikuti orientasi layar, diambil persis dari contoh di layar 1080x2400:
-    //  - portrait : kiri 80, atas 447, lebar 880, tinggi 1318
-    //  - landscape: kiri 55, atas 85,  lebar 828, tinggi 920 (layar 2400x1080)
+    // Ukuran jendela mengikuti orientasi layar:
+    //  - portrait : kiri 80, atas 447, lebar 880, tinggi 1318 (layar 1080x2400)
+    //  - landscape: mentok kiri, atas, dan bawah; lebar 828 dari layar 2400 (setara 34,5% lebar layar)
     // Dihitung sebagai pecahan layar supaya tetap sama di layar lain.
     @Suppress("DEPRECATION")
     private fun floatingBounds(): Rect {
@@ -440,8 +451,8 @@ class OverlayService : Service() {
         val sw = dm.widthPixels
         val shh = dm.heightPixels
         val l: Float; val t: Float; val w: Float; val h: Float
-        if (sw > shh) { // landscape
-            l = 55f / 2400f; t = 85f / 1080f; w = 828f / 2400f; h = 920f / 1080f
+        if (sw > shh) { // landscape: mentok kiri, atas, dan bawah
+            l = 0f; t = 0f; w = 828f / 2400f; h = 1f
         } else {        // portrait
             l = 80f / 1080f; t = 447f / 2400f; w = 880f / 1080f; h = 1318f / 2400f
         }

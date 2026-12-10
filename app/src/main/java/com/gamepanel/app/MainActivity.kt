@@ -12,12 +12,14 @@ import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.view.Gravity
+import android.view.View
 import android.view.ViewGroup
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
+import android.widget.AdapterView
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.EditText
@@ -100,7 +102,7 @@ class MainActivity : Activity() {
         btn("6. Cek Root") { checkRoot() }
         btn("7. Matikan optimasi baterai") { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkg)) }
         btn("8. Akses notifikasi (untuk kartu Musik)") { enableMediaAccess() }
-        btn("9. Pengaturan AI (ChatGPT / Claude)") { aiDialog() }
+        btn("9. Pengaturan AI (ChatGPT / Claude / Gemini / Groq / OpenRouter)") { aiDialog() }
         btn("MULAI ASISTIVE TOUCH MOD") { start() }
         btn("STOP SERVICE") { startService(Intent(this, OverlayService::class.java).setAction(OverlayService.ACTION_STOP)) }
 
@@ -147,20 +149,36 @@ class MainActivity : Activity() {
             setPadding((20 * d).toInt(), (8 * d).toInt(), (20 * d).toInt(), 0)
         }
         val spin = Spinner(this).apply {
-            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
-                arrayOf("OpenAI (ChatGPT)", "Anthropic (Claude)"))
-            setSelection(if (prefs.getString("ai_provider", AiClient.OPENAI) == AiClient.ANTHROPIC) 1 else 0)
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item, AiClient.NAMES)
+            setSelection(AiClient.PROVIDERS.indexOf(AiClient.currentProvider(prefs)))
         }
         val key = EditText(this).apply {
             hint = "API key"
             setSingleLine()
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setText(prefs.getString("ai_key", ""))
         }
-        val model = EditText(this).apply {
-            hint = "Model (kosong = gpt-4o-mini / claude-haiku-5-5)"
-            setSingleLine()
-            setText(prefs.getString("ai_model", ""))
+        val model = EditText(this).apply { setSingleLine() }
+        // Key & model disimpan per penyedia; field ikut berganti saat penyedia diganti.
+        val keys = AiClient.PROVIDERS.associateWith { AiClient.savedKey(prefs, it) }.toMutableMap()
+        val models = AiClient.PROVIDERS.associateWith { AiClient.savedModel(prefs, it) }.toMutableMap()
+        var shown = spin.selectedItemPosition
+        fun load(i: Int) {
+            val p = AiClient.PROVIDERS[i]
+            key.setText(keys[p])
+            model.setText(models[p])
+            model.hint = "Model (kosong = ${AiClient.defaultModel(p)})"
+        }
+        load(shown)
+        spin.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, v: View?, pos: Int, id: Long) {
+                if (pos == shown) return
+                val old = AiClient.PROVIDERS[shown]
+                keys[old] = key.text.toString().trim()
+                models[old] = model.text.toString().trim()
+                shown = pos
+                load(pos)
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
         box.addView(spin)
         box.addView(key)
@@ -169,11 +187,15 @@ class MainActivity : Activity() {
             .setTitle("Pengaturan AI")
             .setView(box)
             .setPositiveButton("Simpan") { _, _ ->
-                prefs.edit()
-                    .putString("ai_provider", if (spin.selectedItemPosition == 1) AiClient.ANTHROPIC else AiClient.OPENAI)
-                    .putString("ai_key", key.text.toString().trim())
-                    .putString("ai_model", model.text.toString().trim())
-                    .apply()
+                val cur = AiClient.PROVIDERS[shown]
+                keys[cur] = key.text.toString().trim()
+                models[cur] = model.text.toString().trim()
+                val e = prefs.edit().putString("ai_provider", cur)
+                for (p in AiClient.PROVIDERS) {
+                    e.putString(AiClient.keyPref(p), keys[p] ?: "")
+                    e.putString(AiClient.modelPref(p), models[p] ?: "")
+                }
+                e.apply()
             }
             .setNegativeButton("Batal", null)
             .show()

@@ -170,7 +170,7 @@ class OverlayService : Service() {
         runCatching { (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).registerDisplayListener(displayListener, main) }
         val ex = Executors.newSingleThreadScheduledExecutor()
         exec = ex
-        ex.execute { openSession() }
+        ex.execute { openSession(); restoreStaleAnims() }
         ex.scheduleWithFixedDelay({ tick() }, 500, 1000, TimeUnit.MILLISECONDS)
         return START_NOT_STICKY
     }
@@ -180,6 +180,7 @@ class OverlayService : Service() {
         if (!running || !::fab.isInitialized) return
         // Jendela panel dibuat untuk satu orientasi: kalau layar berputar saat terbuka, tutup saja
         if (panelOpen) closePanel()
+        if (aiAttached) hideAi()
         // Layar diputar: tempelkan ulang ke pinggir. Diulang sebentar lagi karena ukuran layar bisa telat terbarui.
         settleFab()
     }
@@ -193,6 +194,8 @@ class OverlayService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        hideAi()
+        if (::normal.isInitialized) normal.release()
         fabAnim?.cancel()
         runCatching { (getSystemService(Context.DISPLAY_SERVICE) as DisplayManager).unregisterDisplayListener(displayListener) }
         main.removeCallbacksAndMessages(null)
@@ -273,230 +276,16 @@ class OverlayService : Service() {
         } catch (e: Exception) { }
     }
 
-    private var resizableForced = false
-
-    // Ambil posisi jendela dari keluaran dumpsys: "mBounds=Rect(80, 447 - 960, 1765)" atau "bounds=[80,447][960,1765]".
-    // Hasil yang tidak masuk akal (kosong, atau seukuran layar penuh) diabaikan.
-    private fun parseTaskBounds(text: String): Rect? {
-        // hanya field "mBounds=" / "bounds=" milik task itu sendiri (bukan mis. mLastNonFullscreenBounds)
-        val m = Regex("(?:^|\\s)(?:mBounds|bounds)=Rect\\((-?\\d+), (-?\\d+) - (-?\\d+), (-?\\d+)\\)").find(text)
-            ?: Regex("(?:^|\\s)(?:mBounds|bounds)=\\[(-?\\d+),(-?\\d+)\\]\\[(-?\\d+),(-?\\d+)\\]").find(text)
-            ?: return null
-        val v = m.groupValues.drop(1).map { it.toIntOrNull() ?: return null }
-        val r = Rect(v[0], v[1], v[2], v[3])
-        val scr = screenSize()
-        if (r.width() < dp(100) || r.height() < dp(100)) return null
-        if (r.width() >= scr.x - 4 && r.height() >= scr.y - 4) return null
-        return r
-    }
-
-    private fun openApp(launch: Intent, floating: Boolean) {
-        launch.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        val comp = launch.component?.flattenToShortString()
-        val pkg = launch.component?.packageName
-        val sh = session
-        if (!floating || comp == null || pkg == null || sh == null || sh.dead) {
-            closePanel(animate = true)
-            runCatching { startActivity(launch) }.onFailure { toast("Tidak bisa membuka aplikasi") }
-            return
-        }
-        floatApp(launch, comp, pkg, sh)
-    }
-
-    // Jendela mengambang: tanpa ikon, tanpa tombol silang, tanpa bingkai. Ukuran mengikuti orientasi layar (lihat floatingBounds).
-    private fun floatApp(launch: Intent, comp: String, pkg: String, sh: ShellSession) {
-        val bounds = floatingBounds()
-        closePanel()
-        main.postDelayed({
-            actionExec.execute { startFloating(sh, launch, comp, pkg, bounds) }
-        }, 140)
-    }
-
-    private fun startFloating(sh: ShellSession, launch: Intent, comp: String, pkg: String, bounds: Rect) {
-        if (!resizableForced) {
-            // Opsi pengembang "paksa aktivitas bisa diubah ukuran": supaya semua aplikasi ikut ukuran yang sama
-            sh.run("settings put global force_resizable_activities 1; settings put global enable_non_resizable_multi_window 1")
-            resizableForced = true
-        }
-        // Animasi jendela dimatikan selama jendela dipasang, dan dipulihkan lagi sesudahnya.
-        pauseWindowAnims(sh)
-        try {
-            // Cara utama: ukuran dan posisi ditentukan SAAT membuka (launch bounds), jadi jendela langsung muncul
-            // di tempatnya tanpa tahap "muncul di posisi bawaan lalu digeser/dibesarkan".
-            val id = if (launchWithBounds(launch, bounds)) waitTaskId(sh, pkg) else ""
-            if (id.isNotEmpty() && taskIsFreeform(sh, id)) {
-                // Sebagian aplikasi baru benar-benar menerima ukuran setelah jendelanya siap, jadi ukurannya
-                // diperiksa dan dirapikan beberapa kali sampai dua pemeriksaan berturut-turut sudah pas.
-                sh.run("am task resizeable $id 3 2>&1")
-                var okCount = 0
-                for (i in 0 until 8) {
-                    val now = parseTaskBounds(taskInfo(sh, id))
-                    if (now != null && closeTo(now, bounds)) {
-                        if (++okCount >= 2) break
-                    } else {
-                        okCount = 0
-                        val r = sh.run("am task resize $id ${bounds.left},${bounds.top},${bounds.right},${bounds.bottom} 2>&1")
-                        if (r.contains("rror") || r.contains("xception") || r.contains("sage")) {
-                            sh.run("am task resize $id ${bounds.left} ${bounds.top} ${bounds.right} ${bounds.bottom} 2>&1")
-                        }
-                    }
-                    Thread.sleep(150)
-                }
-                return
-            }
-            // Cadangan: cara lama (buka mengambang lewat shell, lalu atur ukurannya).
-            val out = try { sh.run("am start --user 0 --windowingMode 5 -n $comp 2>&1") } catch (e: Exception) { "Error" }
-            if (out.contains("Error", ignoreCase = true) || out.contains("Exception")) {
-                main.post { runCatching { startActivity(launch) }.onFailure { toast("Tidak bisa membuka aplikasi") } }
-                return
-            }
-            resizeFloating(sh, pkg, bounds)
-        } finally {
-            resumeWindowAnims(sh)
-        }
-    }
-
-    // Buka aktivitas dengan launch bounds (API publik ActivityOptions.setLaunchBounds). Mode mengambang diminta juga
-    // lewat setLaunchWindowingMode kalau tersedia; kalau tidak, sistem memakai mode mengambang karena ada bounds.
-    private fun launchWithBounds(launch: Intent, bounds: Rect): Boolean = try {
-        val opts = android.app.ActivityOptions.makeBasic()
-        opts.setLaunchBounds(Rect(bounds))
-        runCatching {
-            android.app.ActivityOptions::class.java.getMethod("setLaunchWindowingMode", Int::class.javaPrimitiveType)
-                .invoke(opts, 5)
-        }
-        startActivity(Intent(launch).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), opts.toBundle())
-        true
-    } catch (e: Exception) { false }
-
-    private fun closeTo(a: Rect, b: Rect) =
-        kotlin.math.abs(a.left - b.left) < 4 && kotlin.math.abs(a.top - b.top) < 4 &&
-            kotlin.math.abs(a.right - b.right) < 4 && kotlin.math.abs(a.bottom - b.bottom) < 4
-
-    // Baris judul task + beberapa baris sesudahnya (di situ ada mode dan posisi jendela)
-    private fun taskInfo(sh: ShellSession, id: String): String = try {
-        sh.run("dumpsys activity activities | grep -m1 -A30 \"Task{[^ ]* #$id \"").trim()
-    } catch (e: Exception) { "" }
-
-    private fun taskIsFreeform(sh: ShellSession, id: String): Boolean {
-        val line = taskInfo(sh, id).lineSequence().firstOrNull() ?: return false
-        val mode = Regex("mode=(\\w+)").find(line)?.groupValues?.get(1) ?: return false
-        return mode.equals("freeform", ignoreCase = true)
-    }
-
-    // Tunggu sampai task aplikasi yang baru dibuka muncul, lalu kembalikan id-nya ("" kalau tidak ketemu).
-    private fun waitTaskId(sh: ShellSession, pkg: String): String {
-        val digits = Regex("\\d+")
-        val t0 = SystemClock.uptimeMillis()
-        while (SystemClock.uptimeMillis() - t0 < 3000) {
-            val a = sh.run(
-                "dumpsys activity activities | grep -m1 \"ActivityRecord{[^ ]* u0 $pkg/\" | " +
-                    "sed 's/.* t\\([0-9][0-9]*\\)[ }].*/\\1/'"
-            ).trim()
-            if (a.matches(digits)) return a
-            Thread.sleep(30)
-        }
-        return findTaskId(sh, pkg)
-    }
-
-    private val animLock = Any()
-    private var animUsers = 0
-
-    private fun animRestoreCmd(key: String, value: String) =
-        if (Regex("[0-9]+(\\.[0-9]+)?").matches(value)) "settings put global $key $value" else "settings delete global $key"
-
-    private fun pauseWindowAnims(sh: ShellSession) {
-        synchronized(animLock) {
-            if (animUsers++ == 0) {
-                // kalau proses sebelumnya mati sebelum sempat memulihkan, pakai nilai asli yang tersimpan
-                val stale = prefs.getBoolean("anim_paused", false)
-                val w = if (stale) prefs.getString("anim_w", "1.0") ?: "1.0" else sh.run("settings get global window_animation_scale").trim()
-                val t = if (stale) prefs.getString("anim_t", "1.0") ?: "1.0" else sh.run("settings get global transition_animation_scale").trim()
-                prefs.edit().putString("anim_w", w).putString("anim_t", t).putBoolean("anim_paused", true).apply()
-                sh.run("settings put global window_animation_scale 0; settings put global transition_animation_scale 0")
-            }
-        }
-    }
-
-    private fun resumeWindowAnims(sh: ShellSession) {
-        synchronized(animLock) {
-            if (animUsers > 0 && --animUsers == 0) {
-                val w = prefs.getString("anim_w", "1.0") ?: "1.0"
-                val t = prefs.getString("anim_t", "1.0") ?: "1.0"
-                sh.run(animRestoreCmd("window_animation_scale", w) + "; " + animRestoreCmd("transition_animation_scale", t))
-                prefs.edit().putBoolean("anim_paused", false).apply()
-            }
-        }
-    }
-
-    // Aplikasi yang mengunci dirinya ke landscape dianggap game/video: jendelanya dibuat lebar.
-    private fun isLandscapeApp(c: ComponentName): Boolean = try {
-        when (packageManager.getActivityInfo(c, 0).screenOrientation) {
-            ActivityInfo.SCREEN_ORIENTATION_LANDSCAPE,
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
-            ActivityInfo.SCREEN_ORIENTATION_REVERSE_LANDSCAPE,
-            ActivityInfo.SCREEN_ORIENTATION_USER_LANDSCAPE -> true
-            else -> false
-        }
-    } catch (e: Exception) { false }
-
-    // Ukuran jendela mengikuti orientasi layar:
-    //  - portrait : kiri 80, atas 447, lebar 880, tinggi 1318 (layar 1080x2400)
-    //  - landscape: mentok kiri, atas, dan bawah; lebar 828 dari layar 2400 (setara 34,5% lebar layar)
-    // Dihitung sebagai pecahan layar supaya tetap sama di layar lain.
-    @Suppress("DEPRECATION")
-    private fun floatingBounds(): Rect {
-        val dm = android.util.DisplayMetrics()
-        wm.defaultDisplay.getRealMetrics(dm)
-        val sw = dm.widthPixels
-        val shh = dm.heightPixels
-        val l: Float; val t: Float; val w: Float; val h: Float
-        if (sw > shh) { // landscape: mentok kiri, atas, dan bawah
-            l = 0f; t = 0f; w = 828f / 2400f; h = 1f
-        } else {        // portrait
-            l = 80f / 1080f; t = 447f / 2400f; w = 880f / 1080f; h = 1318f / 2400f
-        }
-        val bw = (sw * w).toInt() and 1.inv()
-        val bh = (shh * h).toInt() and 1.inv()
-        val left = (sw * l).toInt().coerceIn(0, (sw - bw).coerceAtLeast(0))
-        val top = (shh * t).toInt().coerceIn(0, (shh - bh).coerceAtLeast(0))
-        return Rect(left, top, left + bw, top + bh)
-    }
-
-    // Id task dicari dari ActivityRecord milik paket (tidak bergantung affinity), cadangan lewat recents.
-    private fun findTaskId(sh: ShellSession, pkg: String): String {
-        val digits = Regex("\\d+")
-        val a = sh.run(
-            "dumpsys activity activities | grep -m1 \"ActivityRecord{[^ ]* u0 $pkg/\" | " +
-                "sed 's/.* t\\([0-9][0-9]*\\)[ }].*/\\1/'"
-        ).trim()
-        if (a.matches(digits)) return a
-        val b = sh.run(
-            "dumpsys activity recents | grep -m1 \"Recent #.*:$pkg \" | " +
-                "sed 's/.*Task{[^ ]* #\\([0-9]*\\) .*/\\1/'"
-        ).trim()
-        return if (b.matches(digits)) b else ""
-    }
-
-    // Cadangan: cari id task aplikasi yang baru dibuka lalu pindahkan ke posisinya.
-    private fun resizeFloating(sh: ShellSession, pkg: String, r: Rect) {
-        val id = waitTaskId(sh, pkg)
-        if (id.isEmpty()) { toast("Jendela $pkg tidak ditemukan, ukuran tidak diatur"); return }
-        // aplikasi yang menandai dirinya tidak bisa diubah ukurannya dipaksa bisa
-        sh.run("am task resizeable $id 3 2>&1")
-        // Ulangi sebentar dengan jeda pendek: sebagian aplikasi baru benar-benar masuk mode mengambang
-        // setelah jendelanya siap. Ukuran yang sama tidak menggeser apa pun.
-        var last = ""
-        for (i in 0 until 9) {
-            last = sh.run("am task resize $id ${r.left},${r.top},${r.right},${r.bottom} 2>&1")
-            if (last.contains("rror") || last.contains("xception") || last.contains("sage")) {
-                last = sh.run("am task resize $id ${r.left} ${r.top} ${r.right} ${r.bottom} 2>&1")
-            }
-            if (i < 8) Thread.sleep(if (i < 4) 90L else 220L)
-        }
-        if (last.contains("rror") || last.contains("xception") || last.contains("sage")) {
-            toast("Resize gagal: " + last.trim().take(80))
-        }
+    // Animasi jendela dipulihkan kalau versi lama aplikasi sempat mematikannya dan prosesnya mati sebelum memulihkan.
+    private fun restoreStaleAnims() {
+        if (!prefs.getBoolean("anim_paused", false)) return
+        val s = session ?: return
+        val w = prefs.getString("anim_w", "1.0") ?: "1.0"
+        val t = prefs.getString("anim_t", "1.0") ?: "1.0"
+        fun cmd(key: String, value: String) =
+            if (Regex("[0-9]+(\\.[0-9]+)?").matches(value)) "settings put global $key $value" else "settings delete global $key"
+        s.run(cmd("window_animation_scale", w) + "; " + cmd("transition_animation_scale", t))
+        prefs.edit().putBoolean("anim_paused", false).apply()
     }
 
     // ---------- UI ----------
@@ -668,7 +457,6 @@ class OverlayService : Service() {
     private fun closePanel(animate: Boolean = false) {
         if (!panelOpen) return
         panelOpen = false
-        if (::normal.isInitialized) normal.stopRepeat()
         main.removeCallbacks(fabFade)
         fab.animate().cancel()
         if (animate) {
@@ -1292,6 +1080,62 @@ class OverlayService : Service() {
         main.postDelayed(single, DOUBLE_TAP_MS)
     }
 
+    // ---------- AI ----------
+    private var aiView: AiChat? = null
+    private var aiAttached = false
+
+    // Jendela chat AI: bisa difokus supaya keyboard muncul, ditaruh di bagian atas layar agar tidak tertutup keyboard.
+    private fun showAi() {
+        closePanel(animate = true)
+        if (aiAttached) return
+        val v = aiView ?: AiChat(this, prefs) { hideAi() }.also { aiView = it }
+        val scr = screenSize()
+        val land = scr.x > scr.y
+        val w = if (land) minOf(scr.x - dp(24), dp(520)) else scr.x - dp(24)
+        val h = (scr.y * (if (land) 0.46f else 0.5f)).toInt()
+        val lp = WindowManager.LayoutParams(
+            w, h, WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or WindowManager.LayoutParams.FLAG_HARDWARE_ACCELERATED,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            y = dp(36)
+            softInputMode = WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE or
+                WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE
+        }
+        runCatching {
+            wm.addView(v, lp)
+            aiAttached = true
+            v.onShow()
+        }.onFailure { toast("Tidak bisa membuka AI") }
+    }
+
+    private fun hideAi() {
+        val v = aiView ?: return
+        if (!aiAttached) return
+        aiAttached = false
+        runCatching {
+            (getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
+                .hideSoftInputFromWindow(v.windowToken, 0)
+        }
+        runCatching { wm.removeView(v) }
+    }
+
+    // Kartu Musik butuh akses notifikasi. Dengan Root/Shizuku diaktifkan langsung, kalau tidak dibuka halaman pengaturannya.
+    private fun requestMediaAccess() {
+        closePanel(animate = true)
+        val cn = ComponentName(this, MediaListener::class.java).flattenToString()
+        val s = session
+        if (s != null && !s.dead) {
+            toast("Mengaktifkan akses notifikasi untuk Musik. Buka panel lagi sebentar lagi.")
+            actionExec.execute { s.run("cmd notification allow_listener $cn") }
+        } else {
+            runCatching {
+                startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            }.onFailure { toast("Tidak bisa membuka pengaturan akses notifikasi") }
+        }
+    }
+
     // ---------- aksi panel ----------
     private fun buildNormalPanel() {
         normal = NormalPanel(this, object : NormalPanel.Actions {
@@ -1303,13 +1147,12 @@ class OverlayService : Service() {
             override fun onRotate() = rotateScreen()
             override fun onHome() = goHome()
             override fun onSettings() = openSystemSettings()
-            override fun onVolume(up: Boolean) = adjustVolume(up)
             override fun onRamClean() = clearMemory()
             override fun onCacheClean() = clearCache()
-            override fun onOpenApp(launch: Intent, floating: Boolean) = openApp(launch, floating)
+            override fun onAi() = showAi()
+            override fun onMediaAccess() = requestMediaAccess()
         })
         host = PanelHost(this, normal.root) { closePanel(animate = true) }
-        normal.reloadApps() // muat ikon aplikasi lebih awal supaya panel langsung terisi saat dibuka
     }
 
     private fun powerOff(reboot: Boolean) {
@@ -1333,16 +1176,6 @@ class OverlayService : Service() {
         runCatching {
             startActivity(Intent(Settings.ACTION_SETTINGS).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }.onFailure { toast("Tidak bisa membuka Pengaturan") }
-    }
-
-    private fun adjustVolume(up: Boolean) {
-        runCatching {
-            audio.adjustStreamVolume(
-                AudioManager.STREAM_MUSIC,
-                if (up) AudioManager.ADJUST_RAISE else AudioManager.ADJUST_LOWER,
-                AudioManager.FLAG_SHOW_UI
-            )
-        }
     }
 
     // Putar layar: potret <-> lanskap. Auto-rotate dimatikan supaya orientasi pilihan ini bertahan.

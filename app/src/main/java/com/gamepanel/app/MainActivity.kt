@@ -2,7 +2,9 @@ package com.gamepanel.app
 
 import android.Manifest
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.AppOpsManager
+import android.content.ComponentName
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
@@ -15,7 +17,11 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
+import android.text.InputType
+import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.EditText
+import android.widget.Spinner
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.SeekBar
@@ -93,6 +99,8 @@ class MainActivity : Activity() {
         btn("5. Izin Shizuku") { requestShizuku() }
         btn("6. Cek Root") { checkRoot() }
         btn("7. Matikan optimasi baterai") { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, pkg)) }
+        btn("8. Akses notifikasi (untuk kartu Musik)") { enableMediaAccess() }
+        btn("9. Pengaturan AI (ChatGPT / Claude)") { aiDialog() }
         btn("MULAI ASISTIVE TOUCH MOD") { start() }
         btn("STOP SERVICE") { startService(Intent(this, OverlayService::class.java).setAction(OverlayService.ACTION_STOP)) }
 
@@ -109,6 +117,66 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         try { Shizuku.removeRequestPermissionResultListener(shizukuListener) } catch (e: Throwable) {}
         super.onDestroy()
+    }
+
+    private fun listenerEnabled(): Boolean =
+        (Settings.Secure.getString(contentResolver, "enabled_notification_listeners") ?: "").contains(packageName)
+
+    // Dengan Root/Shizuku akses notifikasi diaktifkan langsung; kalau tidak, halaman pengaturannya dibuka.
+    private fun enableMediaAccess() {
+        val cn = ComponentName(this, MediaListener::class.java).flattenToString()
+        Thread {
+            val s = ShellProvider.openRoot() ?: if (ShellProvider.shizukuReady()) ShellProvider.openShizuku() else null
+            if (s != null) {
+                s.run("cmd notification allow_listener $cn")
+                s.close()
+            }
+            runOnUiThread {
+                refreshStatus()
+                if (!listenerEnabled()) startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            }
+        }.start()
+    }
+
+    // Pengaturan mesin chat untuk tombol AI. Disimpan di penyimpanan pribadi aplikasi, dibaca langsung oleh panel.
+    private fun aiDialog() {
+        val prefs = getSharedPreferences("game_panel", MODE_PRIVATE)
+        val d = resources.displayMetrics.density
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding((20 * d).toInt(), (8 * d).toInt(), (20 * d).toInt(), 0)
+        }
+        val spin = Spinner(this).apply {
+            adapter = ArrayAdapter(this@MainActivity, android.R.layout.simple_spinner_dropdown_item,
+                arrayOf("OpenAI (ChatGPT)", "Anthropic (Claude)"))
+            setSelection(if (prefs.getString("ai_provider", AiClient.OPENAI) == AiClient.ANTHROPIC) 1 else 0)
+        }
+        val key = EditText(this).apply {
+            hint = "API key"
+            setSingleLine()
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setText(prefs.getString("ai_key", ""))
+        }
+        val model = EditText(this).apply {
+            hint = "Model (kosong = gpt-4o-mini / claude-haiku-5-5)"
+            setSingleLine()
+            setText(prefs.getString("ai_model", ""))
+        }
+        box.addView(spin)
+        box.addView(key)
+        box.addView(model)
+        AlertDialog.Builder(this)
+            .setTitle("Pengaturan AI")
+            .setView(box)
+            .setPositiveButton("Simpan") { _, _ ->
+                prefs.edit()
+                    .putString("ai_provider", if (spin.selectedItemPosition == 1) AiClient.ANTHROPIC else AiClient.OPENAI)
+                    .putString("ai_key", key.text.toString().trim())
+                    .putString("ai_model", model.text.toString().trim())
+                    .apply()
+            }
+            .setNegativeButton("Batal", null)
+            .show()
     }
 
     private fun start() {
@@ -171,6 +239,7 @@ class MainActivity : Activity() {
             "\nSetelan sistem: " + (if (Settings.System.canWrite(this)) "OK" else "belum (opsional)") +
             "\nRekam layar: " + (if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) "mikrofon OK" else "mikrofon BELUM") +
             ", " + (if (projectionAllowed()) "tanpa dialog OK" else "dialog tetap muncul") +
+            "\nAkses notifikasi (Musik): " + (if (listenerEnabled()) "OK" else "BELUM") +
             "\nShizuku: $shizuku\nRoot: $rootText"
     }
 }

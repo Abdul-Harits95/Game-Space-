@@ -39,8 +39,27 @@ object AiClient {
 
     class Config(val provider: String, val key: String, val model: String)
 
+    /** Satu pesan percakapan; [images] berisi gambar JPEG base64 yang dilampirkan. */
+    class Msg(val role: String, val text: String, val images: List<String> = emptyList())
+
+    private const val MAX_IMAGES = 5
+    private const val GROQ_VISION = "meta-llama/llama-4-scout-17b-16e-instruct"
+
+    /** Batasi jumlah gambar yang ikut terkirim: yang terbaru dipertahankan. */
+    private fun imagesPerMessage(history: List<Msg>): List<List<String>> {
+        var left = MAX_IMAGES
+        val out = ArrayList<List<String>>()
+        for (m in history.asReversed()) {
+            val keep = m.images.take(left)
+            left -= keep.size
+            out.add(keep)
+        }
+        return out.asReversed()
+    }
+
     private const val SYSTEM =
-        "Kamu adalah asisten AI di panel cepat HP Android. Jawab singkat, jelas, dan dalam bahasa yang dipakai pengguna."
+        "Kamu adalah asisten AI di panel cepat HP Android. Jawab singkat, jelas, dan dalam bahasa yang dipakai pengguna. " +
+            "Layar kecil: hindari tabel dan judul besar; boleh pakai **tebal** dan daftar dengan tanda -."
 
     fun defaultModel(provider: String) = DEFAULT_MODEL[provider] ?: DEFAULT_MODEL.getValue(OPENAI)
 
@@ -73,8 +92,8 @@ object AiClient {
 
     fun label(cfg: Config) = (SHORT[cfg.provider] ?: "AI") + " · " + cfg.model
 
-    /** Kirim riwayat percakapan (peran, isi) dan kembalikan jawabannya. Memblokir thread, jangan panggil dari thread utama. */
-    fun chat(cfg: Config, history: List<Pair<String, String>>): String {
+    /** Kirim riwayat percakapan dan kembalikan jawabannya. Memblokir thread, jangan panggil dari thread utama. */
+    fun chat(cfg: Config, history: List<Msg>): String {
         if (cfg.key.isEmpty()) throw IOException("API key belum diisi")
         return try {
             if (cfg.provider == ANTHROPIC) claude(cfg, history) else gpt(cfg, history)
@@ -85,20 +104,44 @@ object AiClient {
         }
     }
 
-    private fun gpt(cfg: Config, history: List<Pair<String, String>>): String {
+    private fun gpt(cfg: Config, history: List<Msg>): String {
+        val imgs = imagesPerMessage(history)
+        val hasImages = imgs.any { it.isNotEmpty() }
         val msgs = JSONArray().put(JSONObject().put("role", "system").put("content", SYSTEM))
-        for ((role, text) in history) msgs.put(JSONObject().put("role", role).put("content", text))
-        val body = JSONObject().put("model", cfg.model).put("messages", msgs).toString()
+        for ((i, m) in history.withIndex()) {
+            val content: Any = if (imgs[i].isEmpty()) m.text else JSONArray().apply {
+                put(JSONObject().put("type", "text").put("text", m.text))
+                for (b64 in imgs[i]) put(
+                    JSONObject().put("type", "image_url")
+                        .put("image_url", JSONObject().put("url", "data:image/jpeg;base64,$b64"))
+                )
+            }
+            msgs.put(JSONObject().put("role", m.role).put("content", content))
+        }
+        // model bawaan Groq tidak bisa membaca gambar
+        val model = if (hasImages && cfg.provider == GROQ && cfg.model == DEFAULT_MODEL[GROQ]) GROQ_VISION else cfg.model
+        val body = JSONObject().put("model", model).put("messages", msgs).toString()
         val url = OPENAI_URL[cfg.provider] ?: OPENAI_URL.getValue(OPENAI)
         val res = JSONObject(post(url, mapOf("Authorization" to "Bearer ${cfg.key}"), body))
         return res.getJSONArray("choices").getJSONObject(0).getJSONObject("message").optString("content").trim()
             .ifEmpty { "(jawaban kosong)" }
     }
 
-    private fun claude(cfg: Config, history: List<Pair<String, String>>): String {
+    private fun claude(cfg: Config, history: List<Msg>): String {
+        val imgs = imagesPerMessage(history)
         val msgs = JSONArray()
-        for ((role, text) in history) msgs.put(JSONObject().put("role", role).put("content", text))
-        val body = JSONObject().put("model", cfg.model).put("max_tokens", 1024).put("system", SYSTEM)
+        for ((i, m) in history.withIndex()) {
+            val content: Any = if (imgs[i].isEmpty()) m.text else JSONArray().apply {
+                for (b64 in imgs[i]) put(
+                    JSONObject().put("type", "image").put(
+                        "source", JSONObject().put("type", "base64").put("media_type", "image/jpeg").put("data", b64)
+                    )
+                )
+                put(JSONObject().put("type", "text").put("text", m.text))
+            }
+            msgs.put(JSONObject().put("role", m.role).put("content", content))
+        }
+        val body = JSONObject().put("model", cfg.model).put("max_tokens", 2048).put("system", SYSTEM)
             .put("messages", msgs).toString()
         val res = JSONObject(
             post(

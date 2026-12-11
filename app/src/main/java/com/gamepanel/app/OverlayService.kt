@@ -1088,7 +1088,10 @@ class OverlayService : Service() {
     private fun showAi() {
         closePanel(animate = true)
         if (aiAttached) return
-        val v = aiView ?: AiChat(this, prefs) { hideAi() }.also { aiView = it }
+        val v = aiView ?: AiChat(this, prefs, { pickForAi(it) }) { hideAi() }.also {
+            aiView = it
+            AiBridge.reopen = { showAi() }
+        }
         val scr = screenSize()
         val land = scr.x > scr.y
         val w = if (land) minOf(scr.x - dp(24), dp(520)) else scr.x - dp(24)
@@ -1114,11 +1117,24 @@ class OverlayService : Service() {
         val v = aiView ?: return
         if (!aiAttached) return
         aiAttached = false
+        v.onHide()
         runCatching {
             (getSystemService(Context.INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager)
                 .hideSoftInputFromWindow(v.windowToken, 0)
         }
         runCatching { wm.removeView(v) }
+    }
+
+    // Pemilih foto/file, kamera, dan izin mikrofon dibuka lewat activity; jendela AI disembunyikan dulu karena overlay menutupinya.
+    private fun pickForAi(mode: String) {
+        hideAi()
+        runCatching {
+            startActivity(
+                Intent(this, AiPickActivity::class.java)
+                    .putExtra(AiPickActivity.EXTRA_MODE, mode)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        }.onFailure { toast("Tidak bisa membuka pemilih file"); showAi() }
     }
 
     // Kartu Musik butuh akses notifikasi. Dengan Root/Shizuku diaktifkan langsung, kalau tidak dibuka halaman pengaturannya.
